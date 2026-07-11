@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>チルトドライブ - 傾けて運転!</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🚗</text></svg>">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #1a1a2e;
+    font-family: 'Segoe UI', 'Hiragino Sans', 'Noto Sans JP', sans-serif;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    overscroll-behavior: none;
+  }
+  #gameCanvas {
+    display: block;
+    width: 100%; height: 100%;
+  }
+  .overlay {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(10, 10, 30, 0.85);
+    color: #fff;
+    text-align: center;
+    z-index: 10;
+    padding: 24px;
+  }
+  .overlay.hidden { display: none; }
+  .overlay h1 {
+    font-size: clamp(28px, 6vw, 56px);
+    margin-bottom: 12px;
+    background: linear-gradient(90deg, #ff6b6b, #feca57, #48dbfb);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .overlay p {
+    font-size: clamp(14px, 2.5vw, 22px);
+    line-height: 1.7;
+    margin-bottom: 8px;
+    color: #cfd8ff;
+  }
+  .overlay .score-big {
+    font-size: clamp(36px, 8vw, 72px);
+    font-weight: bold;
+    color: #feca57;
+    margin: 10px 0 20px;
+  }
+  .btn {
+    margin-top: 20px;
+    padding: 16px 48px;
+    font-size: clamp(18px, 3.5vw, 28px);
+    font-weight: bold;
+    color: #1a1a2e;
+    background: linear-gradient(135deg, #48dbfb, #feca57);
+    border: none;
+    border-radius: 50px;
+    cursor: pointer;
+    box-shadow: 0 6px 20px rgba(72, 219, 251, 0.4);
+  }
+  .btn:active { transform: scale(0.95); }
+  .hint {
+    margin-top: 24px;
+    font-size: clamp(12px, 2vw, 16px);
+    color: #8a93c4;
+  }
+  #sensorStatus {
+    margin-top: 14px;
+    font-size: clamp(12px, 2vw, 16px);
+    color: #7bed9f;
+  }
+  .tilt-icon {
+    font-size: clamp(40px, 8vw, 80px);
+    margin-bottom: 8px;
+    display: inline-block;
+    animation: tilt 2s ease-in-out infinite;
+  }
+  @keyframes tilt {
+    0%, 100% { transform: rotate(-15deg); }
+    50% { transform: rotate(15deg); }
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<div id="startScreen" class="overlay">
+  <div class="tilt-icon">📱</div>
+  <h1>チルトドライブ</h1>
+  <p>タブレットを左右に傾けてクルマを運転!</p>
+  <p>対向車をよけて、できるだけ遠くまで走ろう🚗💨</p>
+  <button id="startBtn" class="btn">スタート</button>
+  <div id="sensorStatus"></div>
+  <p class="hint">※ センサーが使えない場合は、画面の左右タッチでも操作できます</p>
+</div>
+
+<div id="gameOverScreen" class="overlay hidden">
+  <h1>ゲームオーバー</h1>
+  <p>スコア</p>
+  <div id="finalScore" class="score-big">0</div>
+  <p id="bestScore"></p>
+  <button id="restartBtn" class="btn">もう一度あそぶ</button>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const startScreen = document.getElementById('startScreen');
+  const gameOverScreen = document.getElementById('gameOverScreen');
+  const startBtn = document.getElementById('startBtn');
+  const restartBtn = document.getElementById('restartBtn');
+  const finalScoreEl = document.getElementById('finalScore');
+  const bestScoreEl = document.getElementById('bestScore');
+  const sensorStatusEl = document.getElementById('sensorStatus');
+
+  let W = 0, H = 0, dpr = 1;
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---- 傾きセンサー ----
+  let tiltRaw = 0;        // センサー生値(度)
+  let tiltZero = 0;       // キャリブレーション基準
+  let sensorActive = false;
+  let touchSteer = 0;     // タッチ操作のフォールバック (-1, 0, 1)
+  let keySteer = 0;       // PC デバッグ用
+
+  function onOrientation(e) {
+    if (e.gamma === null && e.beta === null) return;
+    // 画面の向きに応じて「左右の傾き」に相当する軸を選ぶ
+    const angle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+    let t;
+    switch (angle) {
+      case 90:  t = e.beta;   break;  // 横向き(左回転)
+      case -90:
+      case 270: t = -e.beta;  break;  // 横向き(右回転)
+      case 180: t = -e.gamma; break;  // 上下逆
+      default:  t = e.gamma;  break;  // 縦向き
+    }
+    if (t === null || t === undefined) return;
+    tiltRaw = t;
+    if (!sensorActive) {
+      sensorActive = true;
+      tiltZero = tiltRaw; // 最初の値を中立位置としてキャリブレーション
+      sensorStatusEl.textContent = '✅ 傾きセンサー準備OK!';
+    }
+  }
+
+  async function enableSensor() {
+    // iOS 13+ は明示的な許可が必要。Android は不要。
+    if (typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res !== 'granted') {
+          sensorStatusEl.textContent = '⚠️ センサーが許可されませんでした(タッチ操作で遊べます)';
+          return;
+        }
+      } catch (err) { /* 無視してリスナー登録を試みる */ }
+    }
+    window.addEventListener('deviceorientation', onOrientation);
+  }
+
+  // タッチフォールバック:画面の左半分 / 右半分を押している間ステアリング
+  const activeTouches = new Map();
+  function updateTouchSteer() {
+    let s = 0;
+    for (const x of activeTouches.values()) {
+      s += (x < W / 2) ? -1 : 1;
+    }
+    touchSteer = Math.max(-1, Math.min(1, s));
+  }
+  canvas.addEventListener('touchstart', (e) => {
+    for (const t of e.changedTouches) activeTouches.set(t.identifier, t.clientX);
+    updateTouchSteer();
+  }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => {
+    for (const t of e.changedTouches) if (activeTouches.has(t.identifier)) activeTouches.set(t.identifier, t.clientX);
+    updateTouchSteer();
+  }, { passive: true });
+  const endTouch = (e) => {
+    for (const t of e.changedTouches) activeTouches.delete(t.identifier);
+    updateTouchSteer();
+  };
+  canvas.addEventListener('touchend', endTouch, { passive: true });
+  canvas.addEventListener('touchcancel', endTouch, { passive: true });
+
+  // PC デバッグ用キーボード
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') keySteer = -1;
+    if (e.key === 'ArrowRight') keySteer = 1;
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.key === 'ArrowLeft' && keySteer === -1) keySteer = 0;
+    if (e.key === 'ArrowRight' && keySteer === 1) keySteer = 0;
+  });
+
+  // 現在のステアリング入力を -1〜1 で返す
+  function getSteer() {
+    if (sensorActive) {
+      const MAX_TILT = 25; // この角度で最大ステアリング
+      let t = (tiltRaw - tiltZero) / MAX_TILT;
+      // タッチやキーの入力があればそちらを優先(センサー故障時の保険)
+      if (touchSteer !== 0) return touchSteer;
+      if (keySteer !== 0) return keySteer;
+      return Math.max(-1, Math.min(1, t));
+    }
+    return touchSteer !== 0 ? touchSteer : keySteer;
+  }
+
+  // ---- ゲーム状態 ----
+  const LANES = 4;
+  const state = {
+    running: false,
+    carX: 0.5,          // 道路上の位置 0〜1
+    speed: 300,         // px/s 相当のスクロール速度
+    distance: 0,
+    score: 0,
+    obstacles: [],      // {lane, y, color, type}
+    dashOffset: 0,
+    spawnTimer: 0,
+    trees: [],
+    invincible: 0,
+    shake: 0,
+  };
+  let best = 0;
+  try { best = parseInt(localStorage.getItem('tiltdrive_best') || '0', 10); } catch (e) {}
+
+  function roadMetrics() {
+    // 画面中央に道路を描く。縦横どちらでも遊べるように比率で決める
+    const roadW = Math.min(W * 0.7, H * 0.9, 700);
+    const roadX = (W - roadW) / 2;
+    return { roadX, roadW, laneW: roadW / LANES };
+  }
+
+  function resetGame() {
+    state.running = true;
+    state.carX = 0.5;
+    state.speed = 300;
+    state.distance = 0;
+    state.score = 0;
+    state.obstacles = [];
+    state.spawnTimer = 0;
+    state.invincible = 1.2;
+    state.shake = 0;
+    state.trees = [];
+    for (let i = 0; i < 12; i++) {
+      state.trees.push({ side: i % 2, y: Math.random() * H, size: 14 + Math.random() * 14 });
+    }
+    if (sensorActive) tiltZero = tiltRaw; // スタート時の持ち方を中立に
+  }
+
+  const CAR_COLORS = ['#e74c3c', '#9b59b6', '#f39c12', '#16a085', '#2980b9', '#d35400'];
+
+  function spawnObstacle() {
+    const lane = Math.floor(Math.random() * LANES);
+    // 同じ高さに全レーン埋まらないようにチェック
+    const nearTop = state.obstacles.filter(o => o.y < 120);
+    if (nearTop.length >= LANES - 1) return;
+    if (nearTop.some(o => o.lane === lane)) return;
+    state.obstacles.push({
+      lane,
+      y: -140,
+      color: CAR_COLORS[Math.floor(Math.random() * CAR_COLORS.length)],
+    });
+  }
+
+  // ---- 描画 ----
+  function drawCar(x, y, w, h, color, flip) {
+    ctx.save();
+    ctx.translate(x, y);
+    if (flip) { ctx.rotate(Math.PI); }
+    const r = w * 0.2;
+    // 車体
+    ctx.fillStyle = color;
+    roundRect(-w / 2, -h / 2, w, h, r);
+    ctx.fill();
+    // ルーフ
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    roundRect(-w * 0.35, -h * 0.15, w * 0.7, h * 0.42, r * 0.7);
+    ctx.fill();
+    // フロントガラス
+    ctx.fillStyle = 'rgba(180,220,255,0.85)';
+    roundRect(-w * 0.33, -h * 0.30, w * 0.66, h * 0.16, r * 0.5);
+    ctx.fill();
+    // ヘッドライト
+    ctx.fillStyle = '#fff9c4';
+    roundRect(-w * 0.38, -h * 0.5, w * 0.18, h * 0.07, 3);
+    ctx.fill();
+    roundRect(w * 0.2, -h * 0.5, w * 0.18, h * 0.07, 3);
+    ctx.fill();
+    // タイヤ
+    ctx.fillStyle = '#111';
+    roundRect(-w * 0.55, -h * 0.36, w * 0.12, h * 0.2, 3);
+    ctx.fill();
+    roundRect(w * 0.43, -h * 0.36, w * 0.12, h * 0.2, 3);
+    ctx.fill();
+    roundRect(-w * 0.55, h * 0.16, w * 0.12, h * 0.2, 3);
+    ctx.fill();
+    roundRect(w * 0.43, h * 0.16, w * 0.12, h * 0.2, 3);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function draw() {
+    const { roadX, roadW, laneW } = roadMetrics();
+
+    ctx.save();
+    if (state.shake > 0) {
+      ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+    }
+
+    // 草地
+    ctx.fillStyle = '#2d5a3d';
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+
+    // 木
+    for (const tree of state.trees) {
+      const tx = tree.side === 0 ? roadX * 0.5 : W - roadX * 0.5;
+      ctx.fillStyle = '#1e4028';
+      ctx.beginPath();
+      ctx.arc(tx, tree.y, tree.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#295c38';
+      ctx.beginPath();
+      ctx.arc(tx - tree.size * 0.3, tree.y - tree.size * 0.3, tree.size * 0.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 道路
+    ctx.fillStyle = '#3a3a45';
+    ctx.fillRect(roadX, -20, roadW, H + 40);
+
+    // 路肩ライン
+    ctx.fillStyle = '#f1c40f';
+    ctx.fillRect(roadX + 4, -20, 5, H + 40);
+    ctx.fillRect(roadX + roadW - 9, -20, 5, H + 40);
+
+    // 車線(破線)
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 4;
+    ctx.setLineDash([36, 44]);
+    ctx.lineDashOffset = -state.dashOffset;
+    for (let i = 1; i < LANES; i++) {
+      const x = roadX + laneW * i;
+      ctx.beginPath();
+      ctx.moveTo(x, -20);
+      ctx.lineTo(x, H + 20);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // 障害物(対向車)
+    const carW = laneW * 0.62;
+    const carH = carW * 1.7;
+    for (const o of state.obstacles) {
+      const ox = roadX + laneW * (o.lane + 0.5);
+      drawCar(ox, o.y, carW, carH, o.color, true);
+    }
+
+    // 自分の車
+    const px = roadX + state.carX * roadW;
+    const py = H - carH * 0.9;
+    if (state.invincible <= 0 || Math.floor(state.invincible * 10) % 2 === 0) {
+      drawCar(px, py, carW, carH, '#48dbfb', false);
+    }
+
+    ctx.restore();
+
+    // HUD
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    roundRect(12, 12, 210, 74, 14);
+    ctx.fill();
+    ctx.fillStyle = '#feca57';
+    ctx.font = 'bold 30px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('スコア ' + Math.floor(state.score), 26, 46);
+    ctx.fillStyle = '#8fd3ff';
+    ctx.font = '18px sans-serif';
+    ctx.fillText(Math.floor(state.speed / 3) + ' km/h', 26, 74);
+
+    // ステアリングインジケーター
+    const steer = getSteer();
+    const bw = Math.min(260, W * 0.4);
+    const bx = W / 2 - bw / 2;
+    const by = H - 26;
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    roundRect(bx, by - 7, bw, 14, 7);
+    ctx.fill();
+    ctx.fillStyle = '#48dbfb';
+    ctx.beginPath();
+    ctx.arc(bx + bw / 2 + steer * (bw / 2 - 10), by, 11, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // ---- ゲームループ ----
+  let lastTime = 0;
+  function loop(ts) {
+    requestAnimationFrame(loop);
+    if (!lastTime) { lastTime = ts; return; }
+    let dt = (ts - lastTime) / 1000;
+    lastTime = ts;
+    if (dt > 0.1) dt = 0.1; // タブ復帰などの巨大 dt を防ぐ
+
+    if (state.running) update(dt);
+    draw();
+  }
+
+  function update(dt) {
+    const { laneW, roadW } = roadMetrics();
+
+    // ステアリング
+    const steer = getSteer();
+    const steerSpeed = 1.1; // 1秒で道路幅を横切る速さの係数
+    state.carX += steer * steerSpeed * dt;
+    const margin = (laneW * 0.62) / 2 / roadW + 0.01;
+    state.carX = Math.max(margin, Math.min(1 - margin, state.carX));
+
+    // スピードアップ
+    state.speed = Math.min(900, state.speed + 8 * dt);
+    state.distance += state.speed * dt;
+    state.score += state.speed * dt * 0.05;
+    state.dashOffset += state.speed * dt;
+
+    // 木のスクロール
+    for (const tree of state.trees) {
+      tree.y += state.speed * 0.85 * dt;
+      if (tree.y > H + 40) {
+        tree.y = -40;
+        tree.size = 14 + Math.random() * 14;
+      }
+    }
+
+    // 障害物のスポーン(速度が上がると間隔が縮む)
+    state.spawnTimer -= dt;
+    if (state.spawnTimer <= 0) {
+      spawnObstacle();
+      state.spawnTimer = Math.max(0.35, 1.15 - state.speed / 1200);
+    }
+
+    // 障害物の移動と当たり判定
+    const carW = laneW * 0.62;
+    const carH = carW * 1.7;
+    const { roadX } = roadMetrics();
+    const px = roadX + state.carX * roadW;
+    const py = H - carH * 0.9;
+
+    if (state.invincible > 0) state.invincible -= dt;
+    if (state.shake > 0) state.shake = Math.max(0, state.shake - 40 * dt);
+
+    for (let i = state.obstacles.length - 1; i >= 0; i--) {
+      const o = state.obstacles[i];
+      o.y += state.speed * 1.35 * dt; // 対向車は自車より速く流れる
+      if (o.y > H + 160) {
+        state.obstacles.splice(i, 1);
+        state.score += 10; // よけたボーナス
+        continue;
+      }
+      if (state.invincible <= 0) {
+        const ox = roadX + laneW * (o.lane + 0.5);
+        if (Math.abs(ox - px) < carW * 0.92 && Math.abs(o.y - py) < carH * 0.82) {
+          gameOver();
+          return;
+        }
+      }
+    }
+  }
+
+  function gameOver() {
+    state.running = false;
+    state.shake = 24;
+    const score = Math.floor(state.score);
+    if (score > best) {
+      best = score;
+      try { localStorage.setItem('tiltdrive_best', String(best)); } catch (e) {}
+      bestScoreEl.textContent = '🏆 新記録!';
+    } else {
+      bestScoreEl.textContent = 'ベストスコア: ' + best;
+    }
+    finalScoreEl.textContent = score;
+    // 衝突の余韻を見せてからオーバーレイ表示
+    setTimeout(() => gameOverScreen.classList.remove('hidden'), 550);
+  }
+
+  // ---- 画面遷移 ----
+  startBtn.addEventListener('click', async () => {
+    await enableSensor();
+    // フルスクリーン化(失敗しても続行)
+    try {
+      if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch (e) {}
+    startScreen.classList.add('hidden');
+    resetGame();
+  });
+
+  restartBtn.addEventListener('click', () => {
+    gameOverScreen.classList.add('hidden');
+    resetGame();
+  });
+
+  // センサーの事前チェック(Android では許可なしで発火する)
+  if (typeof DeviceOrientationEvent !== 'undefined' &&
+      typeof DeviceOrientationEvent.requestPermission !== 'function') {
+    window.addEventListener('deviceorientation', onOrientation);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
